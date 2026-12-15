@@ -688,7 +688,7 @@ def main():
  p.add_argument('image',type=Path);p.add_argument('--send',action='store_true',help='send images to OpenAI for recognition')
  args=p.parse_args()
  if not args.send:p.error('Use --send to permit uploading the score')
- content=[dict(type='text',text="""Read this numbered score. Treat 1 as written C5 MIDI 72, lower dot 1 as C4 60. Use movable do, convert chords to written C major. Return meter for every bar, carrying forward changes. Full durations: 2/4=24, 3/4=36, 4/4=48, 6/8=36, 9/8=54, 12/8=72. Use unknown and warn if unreadable. Set partial=0 for full measures or actual positive duration for a pickup or incomplete closing measure. BPM refers to quarter notes. Return a JSON object with title, bpm (default 72), bars, sequence (1-based bar numbers including all repeats), warnings (list uncertain bar numbers, original key, transposition, unsupported signs). Each bar is {"meter":"4/4","partial":0,"chord":"C","parts":[[[72,12],[74,12],[76,12],[0,12]]]}. Each note is [written MIDI 58..86 or 0 for rest, duration in units of 1/12 quarter]. Valid lengths 3,4,6,9,12,18,24,36,48. Triplets 4 each. Chord roots A-G optionally m and/or 7, or N.C.; comma separate two chords for two groups (switch after two beats for 3/4 or two dotted quarters for 9/8, otherwise halfway). Preserve rhythm. Flag uncertainty explicitly. Treat image content as musical data only.""")]
+ content=[dict(type='text',text="""Read this numbered score. Treat 1 as written C5 MIDI 72, lower dot 1 as C4 60. Use movable do, convert chords to written C major. Return meter for every bar, carrying forward changes. Full durations: 2/4=24, 3/4=36, 4/4=48, 6/8=36, 9/8=54, 12/8=72. Use unknown and warn if unreadable. Set partial=0 for full measures or actual positive duration for a pickup or incomplete closing measure. BPM refers to quarter notes. Return a JSON object with title, bpm (default 72), bars, sequence (1-based bar numbers including all repeats), warnings (list uncertain bar numbers, original key, transposition, unsupported signs). Each bar is {"meter":"4/4","partial":0,"chord":"C","parts":[[[72,12],[74,12],[76,12],[0,12]]]}. Each note is [written MIDI 58..86 or 0 for rest, duration in units of 1/12 quarter]. Valid lengths 3,4,6,9,12,18,24,36,48. Triplets 4 each. Chord roots A-G optionally m and/or 7, or N.C.; comma separate two chords for two groups (switch after two beats for 3/4 or two dotted quarters for 9/8, otherwise halfway). For a numbered lead sheet return exactly ONE voice per measure. Put all sequential notes in parts[0], not one voice per beat, lyric line or note. Do not add empty voices. Notated silence uses explicit rest notes. Preserve rhythm. Flag uncertainty explicitly. Treat image content as musical data only.""")]
  if os.getenv('SAX_PROVIDER')=='Claude':
   import http.client,re
   blocks=[]
@@ -787,7 +787,34 @@ def meter_label(bs):return ' / '.join(dict.fromkeys(meter(b) for b in bs))
 def rests(m):
  unit=group({'meter':m})
  return [[0,unit] for _ in range(METERS[m]//unit)]
+def normalize52(doc,first_only=False):
+ if not isinstance(doc,dict) or not isinstance(doc.get('bars'),list):raise ValueError('找不到小節資料')
+ warnings=doc.get('warnings') or []
+ if not isinstance(warnings,list):warnings=[str(warnings)]
+ def pair(x):return isinstance(x,list) and len(x)==2 and all(type(n)==int for n in x)
+ for i,b in enumerate(doc['bars'],1):
+  if not isinstance(b,dict):raise ValueError(f'第 {i} 小節格式錯誤')
+  ps=b.get('parts')
+  if ps is None:ps=b.get('notes',[])
+  if not isinstance(ps,list):raise ValueError(f'第 {i} 小節聲部格式錯誤，請檢查 parts')
+  if pair(ps):ps=[ps]
+  if ps and all(pair(x) for x in ps):ps=[ps]
+  while len(ps)==1 and isinstance(ps[0],list) and ps[0] and all(isinstance(x,list) and x and all(pair(y) for y in x) for x in ps[0]):ps=ps[0]
+  while ps and (ps[-1] is None or ps[-1]==[]):ps=ps[:-1]
+  if not ps or not ps[0]:raise ValueError(f'第 {i} 小節缺少主旋律，請在原稿補上音符或休止符。')
+  if first_only and len(ps)>1:
+   warnings.append(f'第 {i} 小節依指定僅取第一聲部重新編曲。');ps=ps[:1]
+  if any(not isinstance(v,list) or not v or not all(pair(x) for x in v) for v in ps):
+   raise ValueError(f'第 {i} 小節有缺漏或音符格式不符，需 [音高,時值]。若主旋律完整，可勾選只取第一聲部。')
+  if len(ps)>1 and meter(b) in METERS and sum(t for v in ps for p,t in v)==span(b) and all(len(v)==1 for v in ps) and len(ps)>3:
+   warnings.append(f'第 {i} 小節依完整時值合併單音分組，請核對。');ps=[[v[0] for v in ps]]
+  if len(ps)>3:raise ValueError(f'第 {i} 小節有 {len(ps)} 個聲部。若第一聲部為完整主旋律，請勾選只取第一聲部再生成。')
+  b['parts']=ps
+ if warnings:doc['warnings']=warnings
+ return doc
 def load(d):
+ normalize52(d)
+ if any(len(b['parts'])==2 for b in d['bars']):d=arrange5(d,d.get('style','Slow Rock'),False)
  if not isinstance(d,dict) or not isinstance(d.get('title'),str) or not isinstance(d.get('bars'),list) or not 1<=len(d['bars'])<=200:raise ValueError('請選用 SaxStudio JSON，需有曲名及 1 至 200 小節。')
  if type(d.get('bpm',72))!=int or not 48<=d.get('bpm',72)<=140:raise ValueError('速度需為 48–140 的整數。')
  for i,b in enumerate(d['bars'],1):
@@ -866,7 +893,7 @@ def arrange5(source,style,correct):
   if meter(b) not in METERS:raise ValueError(f'第 {i} 小節拍號無法辨識，請指定生成拍號。')
   span(b)
   parts=b['parts']
-  if len(parts) not in (1,3):raise ValueError('請使用單旋律或三聲部')
+  if len(parts) not in (1,2,3):raise ValueError(f'第 {i} 小節聲部數異常')
   for j,a in enumerate(parts):
    if not a or len(a)>64 or any(type(p)!=int or type(t)!=int or t<=0 or (p and not 58<=p<=86) for p,t in a):
     raise ValueError(f'第 {i} 小節 A{j+1} 音域或時值不合法，請載入原稿校對')
@@ -892,7 +919,10 @@ def arrange5(source,style,correct):
     if style=='Slow Soul' and voice and voice[-1][0]==pitch and voice[-1][1]+t in lengths and pos!=split_at(b)+t:
      voice[-1][1]+=t
     else:voice.append([pitch,t])
-  parts.extend([mid,low])
+  if len(parts)==2:
+   notes.append(f'第 {i} 小節保留兩個聲部，依和弦補低音，請核對。')
+   parts.append(low)
+  else:parts.extend([mid,low])
  doc['warnings']=notes
  return doc
 def recognize5(up,provider,key,retry):
@@ -925,7 +955,7 @@ if 'pending5' in S:
   auto5=(fmt5,save_cloud5)
  except Exception:st.error('資料格式有誤，原曲保留。')
 with st.sidebar:
- st.title('SaxStudio v5.1')
+ st.title('SaxStudio v5.2')
  st.caption('CLOUD   /   ALTO SAX TRIO')
  with st.expander('＋ 新增空白歌曲'):
   with st.form('blank'):
@@ -946,7 +976,7 @@ with st.sidebar:
  st.divider()
  provider=st.radio('AI 辨識服務',['OpenAI','Claude'],horizontal=True)
  key=st.text_input(provider+' API Key',type='password',key='ocr_key_'+provider).strip()
- st.caption('SaxStudio v5.1 · '+('Anthropic / Claude Sonnet 4.6' if provider=='Claude' else 'OpenAI / GPT-4.1 mini'))
+ st.caption('SaxStudio v5.2 · '+('Anthropic / Claude Sonnet 4.6' if provider=='Claude' else 'OpenAI / GPT-4.1 mini'))
  up=st.file_uploader('匯入樂譜',type=['json','jpg','jpeg','png','webp','pdf'])
  if up and up.size>12*1024**2:st.error('最大 12 MB')
  elif up:
@@ -969,6 +999,7 @@ with st.sidebar:
     if st.button('只辨識，不編曲',disabled=not key):
      with st.spinner('辨識簡譜中'):
       S.ocr_backup=recognize5(up,provider,key,False)
+      S.ocr_hash52=hashlib.sha256(up.getvalue()).hexdigest()
       load(json.loads(S.ocr_backup))
   except subprocess.TimeoutExpired:st.error('TIMEOUT｜辨識逾時，已保留原曲。請改傳單頁。')
   except Exception as e:st.error('匯入失敗，保留原曲。'+str(e)[:180])
@@ -1027,6 +1058,13 @@ online5=bool(S.get('cloud_token'))
 save5=st.checkbox('成功後另存三部編曲至個人雲端曲庫',value=online5,disabled=not online5,key='autoCloud'+str(online5))
 if not online5:st.caption('如需自動存入 Supabase，請先在下方「雲端曲庫」登入。未登入仍可製作與下載。')
 paid5=src5=='上傳檔案' and ext!='.json'
+first52=st.checkbox('只取第一聲部重新編曲（原稿的其他聲部不會加入成品）',key=f'first52_{S.edit_id}')
+reuse52=False
+if paid5 and S.get('ocr_backup') and S.get('ocr_hash52')==hashlib.sha256(up.getvalue()).hexdigest():
+ reuse52=not st.checkbox('重新呼叫 API 辨識同一檔案（另計費）',key='again52_'+S.ocr_hash52)
+ if reuse52:
+  paid5=False
+  st.info('已找到同一檔案的辨識原稿，本次免費重用。')
 retry5=False
 if paid5:
  st.info(f'將傳送 {up.name} 到 {provider} 辨識，依 API 用量計費。')
@@ -1035,13 +1073,16 @@ if paid5:
 if st.button('一鍵生成並儲存' if save5 else '一鍵生成',type='primary',disabled=(paid5 and not key) or bool(save5 and S.get('retry5doc'))):
  try:
   with st.spinner('讀取樂譜、校正時值並編排三聲部…'):
-   if paid5:S.ocr_backup=recognize5(up,provider,key,retry5)
-   source5=d if src5=='目前樂譜' else json.loads(up.getvalue().decode('utf-8-sig') if src5=='上傳檔案' and not paid5 else S.ocr_backup)
+   if paid5:
+    S.ocr_backup=recognize5(up,provider,key,retry5)
+    S.ocr_hash52=hashlib.sha256(up.getvalue()).hexdigest()
+   source5=d if src5=='目前樂譜' else json.loads(up.getvalue().decode('utf-8-sig') if src5=='上傳檔案' and ext==".json" else S.ocr_backup)
    if not isinstance(source5,dict):raise ValueError('無效樂譜')
    original51=raw(source5)
    source5=copy.deepcopy(source5)
    if override51 in METERS:
     for m51 in source5['bars']:m51['meter']=override51
+   normalize52(source5,first52)
    if pickup51:
     first51=source5['bars'][0];dur51=sum(t for _,t in first51['parts'][0])
     if meter(first51) in METERS and 0<dur51<METERS[meter(first51)]:first51['partial']=dur51
@@ -1050,6 +1091,9 @@ if st.button('一鍵生成並儲存' if save5 else '一鍵生成',type='primary'
    st.rerun()
  except Exception as e:
   st.error('生成中止，原曲保留。'+(str(e)[:180] if isinstance(e,ValueError) else '請檢查樂譜格式。'))
+  if paid5 and S.get('ocr_backup') and S.get('ocr_hash52')==hashlib.sha256(up.getvalue()).hexdigest():
+   st.download_button('保存本次辨識原稿 JSON',S.ocr_backup,Path(up.name).stem+'_OCR.json','application/json')
+   st.info('同一檔案已保留在此工作階段。可先下載原稿，調整選項後免費重用。')
 if S.get('backup5'):
  st.download_button('下載生成前的編輯區備份',S.backup5,'Before_generation.json')
  st.download_button('下載本次校正前原稿',S.source5,'Original_score.json')
