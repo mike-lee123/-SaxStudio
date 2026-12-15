@@ -738,6 +738,9 @@ if password and not st.session_state.get('authorized'):
  st.stop()
 st.markdown("""<style>.block-container{max-width:1280px;padding-top:2.3rem}.hero{background:#12303a;color:white;padding:24px 30px;border-radius:16px;margin-bottom:20px}.hero small{color:#9ad8cb;letter-spacing:3px}.hero b{font-size:32px;display:block;margin:8px 0}.hero span{color:#f4cd8f}div[data-testid=stMetric]{padding:10px 18px;background:white;border-radius:12px;border:1px solid #dae3df}</style>""",unsafe_allow_html=True)
 S=st.session_state
+# Existing sessions can predate the route editor. Keep the loaded score intact.
+S.setdefault('rev',0)
+S.setdefault('edit_id',0)
 def raw(obj):return json.dumps(obj,ensure_ascii=False,indent=1).encode()
 def load(d):
  if not isinstance(d,dict) or not isinstance(d.get('title'),str) or not isinstance(d.get('bars'),list) or not 1<=len(d['bars'])<=200:raise ValueError('請選用 SaxStudio JSON，需有曲名及 1 至 200 小節。')
@@ -788,7 +791,7 @@ with st.sidebar:
  st.divider()
  provider=st.radio('AI 辨識服務',['OpenAI','Claude'],horizontal=True)
  key=st.text_input(provider+' API Key',type='password',key='ocr_key_'+provider).strip()
- st.caption('辨識 v3.4 · '+('Anthropic / Claude Sonnet 4.6' if provider=='Claude' else 'OpenAI / GPT-4.1 mini'))
+ st.caption('辨識 v3.4.1 · '+('Anthropic / Claude Sonnet 4.6' if provider=='Claude' else 'OpenAI / GPT-4.1 mini'))
  up=st.file_uploader('匯入樂譜',type=['json','jpg','jpeg','png','webp','pdf'])
  if up and up.size>12*1024**2:st.error('最大 12 MB')
  elif up:
