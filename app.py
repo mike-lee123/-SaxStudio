@@ -881,6 +881,41 @@ def suggest(notes,target=48):
   states=nxt
   i+=3 if triple else 1
  if target in states:return [[p,t] for (p,_),t in zip(notes,states[target][1])]
+def inspect53(doc):
+ rows=[]
+ for i,b in enumerate(doc['bars'],1):
+  if meter(b) not in METERS:raise ValueError(f'第 {i} 小節拍號無法辨識，請指定生成拍號。')
+  target=span(b)
+  for j,v in enumerate(b['parts'],1):
+   if len(v)>64:raise ValueError(f'第 {i} 小節 A{j} 有 {len(v)} 個音符，請檢查原稿小節線。')
+   for k,(p,t) in enumerate(v,1):
+    reason=[]
+    pitch=p;dur=t
+    if p and not 58<=p<=86:
+     reason.append('音域外')
+     if 12<=p<=127:pitch=min((n for n in range(58,87) if (n-p)%12==0),key=lambda n:abs(n-p))
+    if t not in lengths:
+     reason.append('時值不支援')
+     remain=target-sum(x[1] for x in v)+t
+     if remain in lengths and sum(x[1] not in lengths for x in v)==1:dur=remain
+    if reason:rows.append({'小節':i,'聲部':f'A{j}','第幾音':k,'原因':'、'.join(reason),'原音高':p,'原時值':t,'音高 MIDI':pitch,'時值':dur,'移除':False})
+ return rows
+def apply53(doc,rows):
+ draft=copy.deepcopy(doc)
+ if not isinstance(draft.get('warnings'),list):draft['warnings']=[]
+ for row in reversed(rows):
+  i=int(row['小節']);j=int(row['聲部'][1:]);k=int(row['第幾音'])
+  v=draft['bars'][i-1]['parts'][j-1]
+  if row['移除']:
+   if len(v)==1:raise ValueError(f'第 {i} 小節 A{j} 需保留至少一個音或休止符')
+   v.pop(k-1)
+  else:
+   p,t=row['音高 MIDI'],row['時值']
+   if pd.isna(p) or pd.isna(t) or not (p==0 or 58<=p<=86) or int(p)!=p or t not in lengths:
+    raise ValueError(f'第 {i} 小節 A{j} 第 {k} 音仍需手動校對。')
+   v[k-1]=[int(p),int(t)]
+  draft.setdefault('warnings',[]).append(f'第 {i} 小節 A{j} 原第 {k} 音已校對。')
+ return draft
 def arrange5(source,style,correct):
  doc=copy.deepcopy(source)
  doc['style']=style
@@ -896,7 +931,7 @@ def arrange5(source,style,correct):
   if len(parts) not in (1,2,3):raise ValueError(f'第 {i} 小節聲部數異常')
   for j,a in enumerate(parts):
    if not a or len(a)>64 or any(type(p)!=int or type(t)!=int or t<=0 or (p and not 58<=p<=86) for p,t in a):
-    raise ValueError(f'第 {i} 小節 A{j+1} 音域或時值不合法，請載入原稿校對')
+    raise ValueError(f'第 {i} 小節 A{j+1} 請由一鍵生成進入音符校對。')
    total=sum(t for _,t in a)
    if correct and total!=span(b):
     fixed=suggest(a,span(b))
@@ -955,7 +990,7 @@ if 'pending5' in S:
   auto5=(fmt5,save_cloud5)
  except Exception:st.error('資料格式有誤，原曲保留。')
 with st.sidebar:
- st.title('SaxStudio v5.2')
+ st.title('SaxStudio v5.3')
  st.caption('CLOUD   /   ALTO SAX TRIO')
  with st.expander('＋ 新增空白歌曲'):
   with st.form('blank'):
@@ -976,7 +1011,7 @@ with st.sidebar:
  st.divider()
  provider=st.radio('AI 辨識服務',['OpenAI','Claude'],horizontal=True)
  key=st.text_input(provider+' API Key',type='password',key='ocr_key_'+provider).strip()
- st.caption('SaxStudio v5.2 · '+('Anthropic / Claude Sonnet 4.6' if provider=='Claude' else 'OpenAI / GPT-4.1 mini'))
+ st.caption('SaxStudio v5.3 · '+('Anthropic / Claude Sonnet 4.6' if provider=='Claude' else 'OpenAI / GPT-4.1 mini'))
  up=st.file_uploader('匯入樂譜',type=['json','jpg','jpeg','png','webp','pdf'])
  if up and up.size>12*1024**2:st.error('最大 12 MB')
  elif up:
@@ -1066,11 +1101,11 @@ if paid5 and S.get('ocr_backup') and S.get('ocr_hash52')==hashlib.sha256(up.getv
   paid5=False
   st.info('已找到同一檔案的辨識原稿，本次免費重用。')
 retry5=False
-if paid5:
+if paid5 and not S.get("repair53"):
  st.info(f'將傳送 {up.name} 到 {provider} 辨識，依 API 用量計費。')
  retry5=st.checkbox('遇到格式或暫時性連線錯誤時重試一次，可能另計費')
  if not key:st.warning('請先在左側填入對應的 API Key。')
-if st.button('一鍵生成並儲存' if save5 else '一鍵生成',type='primary',disabled=(paid5 and not key) or bool(save5 and S.get('retry5doc'))):
+if st.button('一鍵生成並儲存' if save5 else '一鍵生成',type='primary',disabled=bool(S.get("repair53")) or (paid5 and not key) or bool(save5 and S.get('retry5doc'))):
  try:
   with st.spinner('讀取樂譜、校正時值並編排三聲部…'):
    if paid5:
@@ -1083,6 +1118,10 @@ if st.button('一鍵生成並儲存' if save5 else '一鍵生成',type='primary'
    if override51 in METERS:
     for m51 in source5['bars']:m51['meter']=override51
    normalize52(source5,first52)
+   problems53=inspect53(source5)
+   if problems53:
+    S.repair53=(source5,original51,style5,correct5,pickup51,format5,save5,raw(d))
+    st.rerun()
    if pickup51:
     first51=source5['bars'][0];dur51=sum(t for _,t in first51['parts'][0])
     if meter(first51) in METERS and 0<dur51<METERS[meter(first51)]:first51['partial']=dur51
@@ -1094,6 +1133,31 @@ if st.button('一鍵生成並儲存' if save5 else '一鍵生成',type='primary'
   if paid5 and S.get('ocr_backup') and S.get('ocr_hash52')==hashlib.sha256(up.getvalue()).hexdigest():
    st.download_button('保存本次辨識原稿 JSON',S.ocr_backup,Path(up.name).stem+'_OCR.json','application/json')
    st.info('同一檔案已保留在此工作階段。可先下載原稿，調整選項後免費重用。')
+if S.get('repair53'):
+ draft53,orig53,sty53,fix53,pick53,fmt53,cloud53,prev53=S.repair53
+ rows53=inspect53(draft53)
+ st.subheader('音符校對 · '+str(draft53.get('title','未命名'))[:60])
+ st.warning(f"第 {rows53[0]['小節']} 小節起，共 {len(rows53)} 個音符待核對。原曲尚未取代。")
+ st.caption('右側兩欄為建議值。超出音域會嘗試移動八度，單一異常時值會嘗試用小節剩餘長度補足。請對照原譜，只有誤辨的多餘音才勾移除。')
+ st.caption('音高 MIDI 58–86，休止符 0。時值可用 3、4、6、9、12、18、24、36、48。四分音符為 12。')
+ st.download_button('下載校對前原稿',orig53,'SaxStudio_OCR_original.json','application/json')
+ with st.form('fix53_'+hashlib.sha256(raw(draft53)).hexdigest()):
+  edits53=st.data_editor(pd.DataFrame(rows53),disabled=list(rows53[0])[:6],hide_index=True,width='stretch')
+  accept53=st.form_submit_button('套用校對並繼續生成（不呼叫 API）',type='primary')
+  cancel53=st.form_submit_button('取消校對，保留原曲')
+ if cancel53:
+  S.pop('repair53');st.rerun()
+ if accept53:
+  try:
+   if prev53!=raw(d):raise ValueError('編輯區已變更，請先備份目前歌曲，再取消校對並重用原稿。')
+   revised53=apply53(draft53,edits53.to_dict('records'))
+   if pick53:
+    b53=revised53['bars'][0];t53=sum(t for _,t in b53['parts'][0])
+    if 0<t53<METERS[meter(b53)]:b53['partial']=t53
+   candidate53=arrange5(revised53,sty53,fix53)
+   S.pending5=(candidate53,fmt53,cloud53 and online5,prev53,orig53)
+   S.pop('repair53');st.rerun()
+  except (ValueError,TypeError,KeyError) as err:st.error(str(err)[:180])
 if S.get('backup5'):
  st.download_button('下載生成前的編輯區備份',S.backup5,'Before_generation.json')
  st.download_button('下載本次校正前原稿',S.source5,'Original_score.json')
