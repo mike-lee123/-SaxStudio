@@ -640,10 +640,29 @@ def main():
  for img in images(args.image):
   content.append(dict(type='image_url',image_url=dict(url='data:image/png;base64,'+base64.b64encode(img).decode())))
  r=client.chat.completions.create(model=os.getenv('SAX_MODEL','gpt-4.1-mini'),response_format={'type':'json_object'},messages=[dict(role='user',content=content)])
- data=json.loads(r.choices[0].message.content)
+ if r.choices[0].finish_reason=='length':raise InterruptedError()
+ data=json.loads(r.choices[0].message.content or '')
  with args.image.with_suffix('.review.json').open('x',encoding='utf8') as f:json.dump(data,f,ensure_ascii=False,indent=2)
- print(data.get('warnings',[]))
-if __name__=='__main__':main()
+
+def diagnose(exc):
+ status=getattr(exc,'status_code',None)
+ code=getattr(exc,'code',None)
+ if status==429:
+  if code in ('insufficient_quota','billing_hard_limit_reached'):
+   return '429 QUOTA｜API 額度或帳務上限。請確認金鑰所屬組織的餘額與用量上限。'
+  if code=='rate_limit_exceeded':return '429 RATE｜請求頻率或用量過高。請稍候再試，或一次只傳一頁。'
+  return '429｜請檢查 API 額度與速率限制。'
+ if status in (401,403,404,400,413,422):
+  return str(status)+'｜'+{401:'驗證失敗，請檢查 API Key 是否完整且有效。',403:'拒絕存取，請檢查專案、模型及 Chat Completions 寫入權限。',404:'找不到模型或端點，請檢查模型名稱及存取權。',400:'請求格式或圖片不被接受，請先試單頁 JPG。',413:'檔案過大，請縮小圖片或分頁。',422:'無法處理輸入，請檢查圖片格式。'}[status]
+ if isinstance(status,int) and 500<=status<600:return str(status)+'｜API 服務暫時異常，請稍後重試。'
+ if isinstance(exc,json.JSONDecodeError):return 'JSON｜回覆格式不完整，請裁成單頁重試。'
+ return {'APITimeoutError':'TIMEOUT｜API 等待逾時，請改傳單頁。','APIConnectionError':'NETWORK｜伺服器無法連線至 OpenAI。','UnidentifiedImageError':'IMAGE｜無法讀取圖片，請另存為 JPG。','ModuleNotFoundError':'PACKAGE｜雲端缺少必要套件，請檢查部署日誌。','InterruptedError':'LENGTH｜回覆超過長度上限，請拆成較短樂段。','UnicodeEncodeError':'KEY｜請確認只貼上金鑰本身，不含中文或引號。'}.get(type(exc).__name__,'OCR｜無法完成辨識，請確認檔案可讀並改傳單頁。')
+if __name__=='__main__':
+ import sys
+ try:main()
+ except Exception as exc:
+  print(diagnose(exc),file=sys.stderr)
+  sys.exit(1)
 
 ''',
 'practice.json': r'''{"title":"練習曲","bpm":80,"bars":[{"chord":"C","parts":[[[72,12],[74,12],[76,12],[79,12]]]},{"chord":"G7,C","parts":[[[77,6],[76,6],[74,12],[72,24]]]}]}''',
@@ -718,16 +737,22 @@ with st.sidebar:
       if len(doc)>6 or any(max(p.rect.width,p.rect.height)>1900 for p in doc):raise ValueError('限六頁內的一般大小 PDF')
       st.image(doc[0].get_pixmap().tobytes('png'))
     else:st.image(up.getvalue())
-    key=st.text_input('自己的 OpenAI API Key',type='password')
-    st.caption('按下辨識將上傳整份檔案至 OpenAI API，可能收費。請核對辨識結果。')
+    key=st.text_input('自己的 OpenAI API Key',type='password').strip()
+    st.caption('辨識 v3.1 · 按下辨識將上傳整份檔案至 OpenAI API，可能收費。請核對辨識結果。')
     if st.button('傳送並辨識',disabled=not key):
      with tempfile.TemporaryDirectory() as tmp,st.spinner('辨識簡譜中'):
       path=Path(tmp)/('input'+ext);path.write_bytes(up.getvalue())
       env=dict(os.environ,PYTHONUTF8='1',OPENBLAS_NUM_THREADS='1',OMP_NUM_THREADS='1')
       if key:env['OPENAI_API_KEY']=key
       r=subprocess.run([sys.executable,str(BASE/'recognize.py'),str(path),'--send'],env=env,capture_output=True,timeout=240)
-      if r.returncode:raise ValueError('辨識未完成。請檢查網路、模型權限及 API 額度。')
+      if r.returncode:
+       lines=r.stderr.decode('utf8','replace').strip().splitlines()
+       reason=lines[-1] if lines else ''
+       if not re.match(r'^(?:[45][0-9]{2}(?: QUOTA| RATE)?|JSON|TIMEOUT|NETWORK|IMAGE|PACKAGE|LENGTH|KEY|OCR)｜',reason):
+        reason='WORKER｜辨識程序中止，請縮小圖片或減少 PDF 頁數。'
+       raise ValueError(reason)
       load(json.loads(path.with_suffix('.review.json').read_text('utf8')))
+  except subprocess.TimeoutExpired:st.error('TIMEOUT｜辨識逾時，已保留原曲。請改傳單頁。')
   except Exception as e:st.error('匯入失敗，保留原曲。'+str(e)[:180])
  st.caption('切換曲目前請先保存 JSON。')
  d=S.doc;rev=S.rev
@@ -808,6 +833,3 @@ if S.get('result'):
       st.image(pdf[page-1].get_pixmap(matrix=fitz.Matrix(1.7,1.7)).tobytes('png'))
     elif suffix=='mp3':st.audio(str(file),format='audio/mpeg')
     elif suffix=='mp4':st.video(str(file))
-
-
-
