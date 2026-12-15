@@ -764,6 +764,7 @@ def load(d):
  if problem:
   d=dict(d,sequence=natural,repeat_review={'reason':problem,'original':seq})
  S.edit_id=S.get('edit_id',0)+1
+ S.pop('rhythm_undo',None);S.pop('rhythm_original',None)
  S.doc=d;S.rev=S.get('rev',0)+1;S.pop('result',None);S.bar=1
 def sample(f):load(json.loads((BASE/f).read_text('utf-8-sig')))
 if 'cloud_dir' not in S:
@@ -791,7 +792,7 @@ with st.sidebar:
  st.divider()
  provider=st.radio('AI 辨識服務',['OpenAI','Claude'],horizontal=True)
  key=st.text_input(provider+' API Key',type='password',key='ocr_key_'+provider).strip()
- st.caption('辨識 v3.4.1 · '+('Anthropic / Claude Sonnet 4.6' if provider=='Claude' else 'OpenAI / GPT-4.1 mini'))
+ st.caption('辨識 v3.5 · '+('Anthropic / Claude Sonnet 4.6' if provider=='Claude' else 'OpenAI / GPT-4.1 mini'))
  up=st.file_uploader('匯入樂譜',type=['json','jpg','jpeg','png','webp','pdf'])
  if up and up.size>12*1024**2:st.error('最大 12 MB')
  elif up:
@@ -842,8 +843,67 @@ order=d.get('sequence',list(range(1,len(d['bars'])+1)))
 st.markdown(f'<div class="hero"><small>編曲工作室　 /　 ALTO SAX</small><b>{html.escape(d["title"])}</b><span>Slow Rock　 ·　 4/4　 ·　 記譜 C 大調　 /　 實音 E♭ 大調</span></div>',unsafe_allow_html=True)
 bad=list(issues(d))
 for col,(label,val) in zip(st.columns(4),[('譜面小節',len(d['bars'])),('展開小節',len(order)),('演奏秒數',round(240*len(order)/d['bpm'])),('待修正',len(bad))]):col.metric(label,val)
-if d.get('warnings'):st.warning(str(d['warnings']))
-if bad:st.error(' ｜ '.join(bad[:6]))
+def suggest(notes):
+ # DP over elapsed ticks. Only preserve existing complete triplets on beat boundaries.
+ if not 1<=len(notes)<=16 or any(t<=0 for _,t in notes):return
+ states={0:(0,[])}
+ i=0
+ while i<len(notes):
+  old=notes[i][1]
+  triple=old==4
+  if triple and [t for _,t in notes[i:i+3]]!=[4,4,4]:return
+  options=[[4,4,4]] if triple else [[x] for x in lengths if x!=4]
+  nxt={}
+  for pos,(cost,path) in states.items():
+   if triple and pos%12:continue
+   for opt in options:
+    end=pos+sum(opt)
+    if end>48:continue
+    score=cost+(0 if old==opt[0] else 1+3*((old-opt[0])/max(old,opt[0]))**2)
+    if end not in nxt or score<nxt[end][0]:nxt[end]=(score,path+opt)
+  states=nxt
+  i+=3 if triple else 1
+ if 48 in states:return [[p,t] for (p,_),t in zip(notes,states[48][1])]
+if d.get('warnings'):
+ with st.expander('辨識備註 · 請核對原調、變拍、三連音及反覆'):
+  for w in (d['warnings'] if isinstance(d['warnings'],list) else [d['warnings']]):st.text(str(w))
+if bad:
+ st.warning(f'共 {len(bad)} 項待校對。已保留音符，不必重新辨識。')
+ with st.expander('查看所有待修正項目'):
+  for msg in bad:st.text(msg)
+fixes={}
+for bi,measure in enumerate(d['bars']):
+ for voice,notes in enumerate(measure['parts']):
+  total=sum(t for _,t in notes)
+  if total!=48:fixes[(bi,voice)]=(total,suggest(notes))
+if fixes or S.get('rhythm_undo'):
+ with st.expander('時值校對 · 4/4 練習草稿',expanded=True):
+  st.caption('12 單位為一拍。建議只調整時值，保留音高、音符數和小節線。弱起、變拍、漏音或錯誤分小節請手動核對。')
+  if fixes:
+   table=[]
+   for (bi,voice),(total,proposal) in fixes.items():
+    old=d['bars'][bi]['parts'][voice]
+    table.append({'小節':bi+1,'聲部':'A'+str(voice+1),'拍數':round(total/12,3),'差異':('少' if total<48 else '多')+f'{abs(total-48)/12:.2f} 拍','原時值':' '.join(str(t) for _,t in old),'建議時值':' '.join(str(t) for _,t in proposal) if proposal else '請手動校對'})
+   st.dataframe(pd.DataFrame(table),hide_index=True,width='stretch')
+   choices={f'第 {i+1} 小節 A{j+1}':(i,j) for i,j in fixes}
+   selected=st.selectbox('定位待修正小節',list(choices),key='loc'+str(rev))
+   target=choices[selected]
+   if st.button('跳至此小節手動校對'):
+    S.bar=target[0]+1
+    S[f'part{rev}_{target[0]}']=['主旋律','和聲','低音'][target[1]]
+   all_bars=st.checkbox('套用所有可修正小節（含可能的弱起與變拍）',key='all'+str(rev))
+   changes={k:p for k,(_,p) in fixes.items() if p and (all_bars or k==target)}
+   if st.button(f'套用 4/4 草稿（{len(changes)} 個聲部小節）',disabled=not changes):
+    S.setdefault('rhythm_original',raw(d))
+    S.rhythm_undo=copy.deepcopy(d)
+    for (i,j),notes in changes.items():d['bars'][i]['parts'][j]=notes
+    S.rev+=1
+    st.rerun()
+  if S.get('rhythm_undo'):
+   st.info('已套用推算時值，請對照原譜試聽。復原會回到上次套用前，包含之後的手動變更。')
+   st.download_button('保存首次調整前的原譜 JSON',S.rhythm_original,safe+'_原譜.json','application/json')
+   if st.button('復原上次套用'):
+    S.doc=S.pop('rhythm_undo');S.rev+=1;S.edit_id+=1;st.rerun()
 review=d.get('repeat_review')
 if isinstance(review,dict):
  st.warning(str(review.get('reason','請確認反覆'))+'。已保留音符，暫按譜面順奏一次。請核對反覆段。')
