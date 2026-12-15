@@ -1,0 +1,66 @@
+<!doctype html><html lang="zh-Hant"><meta charset="utf-8">
+<style>
+*{box-sizing:border-box}body{margin:0;font:15px system-ui;color:#163e45;background:#f0f7f6;padding:14px;border-radius:12px}div{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:5px 0}input,button,select{font:inherit;color:inherit;border:1px solid #aac9c6;background:white;border-radius:7px;padding:8px;min-width:0;max-width:100%}input,select{flex:1 1 180px}button{cursor:pointer}#save{background:#086864;color:white}#del{color:#9c3224}button:disabled{opacity:.45;cursor:default}small{display:block;font-size:13px;margin-top:7px}#msg{font-weight:600;overflow-wrap:anywhere}
+</style>
+<div><b id="count">我的曲庫</b><button id="save">儲存為新曲</button><button id="update">更新已載入曲目</button></div>
+<div><input type="search" placeholder="搜尋曲名" aria-label="搜尋曲名" id="query"><select aria-label="我的歌曲" id="list"></select><button id="open">開啟</button><button id="del">刪除</button></div>
+<small id="msg" role="status"></small>
+<small>只保存在此瀏覽器，使用同一瀏覽器設定檔的人可讀取。清除網站資料會移除存檔。請另存 JSON 備份。</small>
+<script>
+const el=id=>document.getElementById(id),prefix='saxstudio.songs.v1.',list=el('list')
+let args,rows=[]
+const send=(type,data={})=>parent.postMessage({isStreamlitMessage:true,type:'streamlit:'+type,...data},'*')
+const resize=()=>send('setFrameHeight',{height:document.body.offsetHeight+6})
+new ResizeObserver(resize).observe(document.body)
+function notice(t){el('msg').textContent=t}
+function read(id){return JSON.parse(localStorage.getItem(prefix+id))}
+function refresh(prefer=list.value){
+ rows=[]
+ for(let i=0;i<localStorage.length;i++){
+  const k=localStorage.key(i)
+  if(!k?.startsWith(prefix))continue
+  try{const r=read(k.slice(prefix.length));if(typeof r.doc.title==='string'&&Array.isArray(r.doc.bars))rows.push(r)}catch{}
+ }
+ rows.sort((a,b)=>b.time-a.time)
+ const visible=rows.filter(r=>r.doc.title.toLowerCase().includes(el('query').value.trim().toLowerCase()))
+ list.replaceChildren(...visible.map(r=>new Option(r.doc.title+' · '+r.doc.bars.length+' 小節 · '+new Date(r.time).toLocaleString('zh-TW'),r.id)))
+ if(visible.some(r=>r.id===prefer))list.value=prefer
+ if(!visible.length)list.add(new Option(rows.length?'找不到歌曲':'尚未儲存歌曲',''))
+ el('count').textContent='我的曲庫 · 本機 '+rows.length+' 首'
+ el('open').disabled=el('del').disabled=!visible.length
+ el('update').disabled=!args?.active||!rows.some(r=>r.id===args.active)
+}
+function signal(action,r){send('setComponentValue',{dataType:'json',value:{action,id:r.id,version:r.version,doc:action==='open'?r.doc:null,nonce:crypto.randomUUID()}})}
+function guard(fn){return ()=>{try{fn()}catch{notice('無法讀寫，請檢查網站儲存權限或剩餘空間，並下載 JSON 備份。')}}}
+function save(edit){
+ if(!args.doc.title.trim())return notice('請先填寫曲名')
+ const id=edit?args.active:crypto.randomUUID()
+ if(edit){
+  const old=read(id)
+  if(old?.version!==args.version)return notice('其他分頁已變更此曲，請另存為新曲。')
+  if(!confirm('更新「'+old.doc.title+'」為目前已套用的版本？'))return
+ }
+ const r={id,doc:args.doc,time:Date.now(),version:crypto.randomUUID()}
+ localStorage.setItem(prefix+id,JSON.stringify(r))
+ el('query').value='';refresh(id);notice('已儲存「'+r.doc.title+'」');signal('saved',r)
+}
+el('save').onclick=guard(()=>save(false))
+el('update').onclick=guard(()=>save(true))
+el('query').oninput=guard(()=>refresh())
+el('open').onclick=guard(()=>{
+ const r=read(list.value)
+ if(JSON.stringify(args.doc)!==JSON.stringify(r.doc)&&!confirm('開啟「'+r.doc.title+'」？尚未儲存的編輯會被取代。'))return
+ notice('');signal('open',r)
+})
+el('del').onclick=guard(()=>{
+ const r=read(list.value)
+ if(confirm('確定從本機刪除「'+r.doc.title+'」？無法復原。')){
+ localStorage.removeItem(prefix+r.id);refresh();notice('已從曲庫刪除，編輯區保留原內容。');signal('deleted',r)}
+})
+addEventListener('storage',guard(()=>refresh()))
+addEventListener('message',e=>{
+ if(e.source!==parent||e.data?.type!=='streamlit:render')return
+ args=e.data.args;guard(()=>refresh())();resize()
+})
+send('componentReady',{apiVersion:1})
+</script></html>
