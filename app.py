@@ -767,6 +767,7 @@ def load(d):
   d=dict(d,sequence=natural,repeat_review={'reason':problem,'original':seq})
  S.edit_id=S.get('edit_id',0)+1
  S.pop('rhythm_undo',None);S.pop('rhythm_original',None)
+ for k in ('local_id','local_version','cloud_active'):S.pop(k,None)
  S.doc=d;S.rev=S.get('rev',0)+1;S.pop('result',None);S.bar=1
 def sample(f):load(json.loads((BASE/f).read_text('utf-8-sig')))
 if 'cloud_dir' not in S:
@@ -787,8 +788,19 @@ lengths=[3,4,6,9,12,18,24,36,48]
 def num(p):
  return '0' if not p else ['1','♯1','2','♯2','3','4','♯4','5','♯5','6','♭7','7'][p%12]+('↑' if p>=84 else '↓'*max(0,6-p//12))
 with st.sidebar:
- st.title('SaxStudio')
+ st.title('SaxStudio v4.0')
  st.caption('CLOUD   /   ALTO SAX TRIO')
+ with st.expander('＋ 新增空白歌曲'):
+  with st.form('blank'):
+   new_title=st.text_input('新曲名稱',max_chars=40)
+   bars_n=st.number_input('小節數',1,200,16)
+   parts_n=st.radio('編曲方式',['單旋律自動配器','手動三部'])
+   st.caption('建立前請先儲存原曲。空白曲以全小節休止符開始。')
+   if st.form_submit_button('建立並取代編輯區'):
+    if not new_title.strip():st.error('請填寫新曲名稱')
+    else:
+     voices=1 if parts_n.startswith('單') else 3
+     load(dict(title=new_title.strip(),bpm=75,sequence=list(range(1,bars_n+1)),bars=[dict(chord='C',parts=[[[0,48]] for _ in range(voices)]) for _ in range(bars_n)]))
  songs={'舊情綿綿 · 三部':'demo.json','可憐戀花再會吧 · 三部 · 70 小節':'11352.json','練習曲 · 單旋律':'practice.json'}
  source=st.selectbox('內建曲庫',list(songs))
  if source.startswith('可憐'):st.caption('Slow Soul · 75 BPM · 移調練習版 · 無需 API Key')
@@ -796,7 +808,7 @@ with st.sidebar:
  st.divider()
  provider=st.radio('AI 辨識服務',['OpenAI','Claude'],horizontal=True)
  key=st.text_input(provider+' API Key',type='password',key='ocr_key_'+provider).strip()
- st.caption('SaxStudio v3.6 · '+('Anthropic / Claude Sonnet 4.6' if provider=='Claude' else 'OpenAI / GPT-4.1 mini'))
+ st.caption('SaxStudio v4.0 · '+('Anthropic / Claude Sonnet 4.6' if provider=='Claude' else 'OpenAI / GPT-4.1 mini'))
  up=st.file_uploader('匯入樂譜',type=['json','jpg','jpeg','png','webp','pdf'])
  if up and up.size>12*1024**2:st.error('最大 12 MB')
  elif up:
@@ -845,6 +857,92 @@ with st.sidebar:
 safe=re.sub(r'[^\w -]','',d['title']).strip() or 'Score'
 order=d.get('sequence',list(range(1,len(d['bars'])+1)))
 st.markdown(f'<div class="hero"><small>編曲工作室　 /　 ALTO SAX</small><b>{html.escape(d["title"])}</b><span>{"Slow Soul" if d.get("style")=="Slow Soul" else "Slow Rock"}　 ·　 4/4　 ·　 記譜 C 大調　 /　 實音 E♭ 大調</span></div>',unsafe_allow_html=True)
+import streamlit.components.v1 as components
+book=components.declare_component('saxbook',path=str(Path(__file__).resolve().parent/'songbook'))
+st.caption('先套用小節與演奏順序，再儲存。儲存內容包括曲名、速度、和弦、聲部與演奏順序。')
+event=book(doc=d,active=S.get('local_id'),version=S.get('local_version'),key='saxbook4',default=None)
+if event and event.get('nonce')!=S.get('book_nonce'):
+ S.book_nonce=event['nonce']
+ if event['action'] in ('open','saved'):
+  if event['action']=='open':
+   try:load(event['doc'])
+   except Exception:
+    st.error('無法開啟這份存檔，請改用備份。')
+    st.stop()
+  S.local_id=event['id'];S.local_version=event['version']
+  st.rerun()
+ elif event['action']=='deleted' and S.get('local_id')==event['id']:
+  S.pop('local_id',None);S.pop('local_version',None)
+  st.rerun()
+st.download_button('備份目前歌曲 JSON',raw(d),safe+'_備份.json','application/json')
+sql="""create table public.sax_songs (
+ id uuid primary key default gen_random_uuid(),
+ owner_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
+ title text not null, doc jsonb not null, version uuid not null default gen_random_uuid(),
+ updated_at timestamptz not null default now()
+);
+alter table public.sax_songs enable row level security;
+revoke all on public.sax_songs from public, anon, authenticated;
+grant select,insert,update,delete on public.sax_songs to authenticated;
+create policy own_songs on public.sax_songs for all to authenticated
+ using ((select auth.uid())=owner_id) with check ((select auth.uid())=owner_id);"""
+try:
+ url=st.secrets.get('SUPABASE_URL','').rstrip('/')
+ pub=st.secrets.get('SUPABASE_PUBLISHABLE_KEY','')
+except FileNotFoundError:url=pub=''
+def cloud(path,method='GET',body=None,token=None):
+ import requests
+ headers={'apikey':pub,'Prefer':'return=representation'}
+ if token:headers['Authorization']='Bearer '+token
+ res=requests.request(method,url+path,headers=headers,json=body,timeout=12,allow_redirects=False)
+ if not 200<=res.status_code<300:raise ValueError('cloud')
+ return res.json()
+with st.expander('雲端曲庫 · 跨裝置存取' if url and pub else '雲端曲庫 · 尚未連線'):
+ if not (re.fullmatch(r'https://[a-z0-9-]+\.supabase\.co',url) and pub.startswith('sb_publishable_')):
+  st.write('管理員可在 Supabase 新專案的 SQL Editor 執行下方 SQL，再於 Authentication 新增使用者。將以下兩項填入 Streamlit 的 Secrets，請勿填入管理金鑰。')
+  st.code('SUPABASE_URL = "https://專案代碼.supabase.co"\nSUPABASE_PUBLISHABLE_KEY = "sb_publishable_..."')
+  st.code(sql,language='sql')
+ else:
+  import uuid,datetime
+  try:
+   if not S.get('cloud_token'):
+    with st.form('cloud_login',clear_on_submit=True):
+     email=st.text_input('雲端帳號 Email')
+     pwd_cloud=st.text_input('雲端密碼',type='password')
+     if st.form_submit_button('登入雲端'):
+      S.cloud_token=cloud('/auth/v1/token?grant_type=password','POST',dict(email=email.strip(),password=pwd_cloud))['access_token']
+      st.rerun()
+   else:
+    if st.button('登出雲端'):
+     for k in ['cloud_token','cloud_active','cloud_rows']:S.pop(k,None)
+     st.rerun()
+    def remote(q,method='GET',body=None):
+     return cloud('/rest/v1/sax_songs'+q,method,body,S.cloud_token)
+    if st.button('重新整理雲端清單'):S.pop('cloud_rows',None)
+    if 'cloud_rows' not in S:S.cloud_rows=remote('?select=id,title,version,updated_at&order=updated_at.desc')
+    query=st.text_input('搜尋雲端曲名')
+    matches={r['id']:r for r in S.cloud_rows if query.casefold() in r['title'].casefold()}
+    active=S.get('cloud_active')
+    def condition(r):return '?id=eq.'+r['id']+'&version=eq.'+r['version']
+    def save_cloud(r=None):
+     if not d['title'].strip():return st.error('請填寫曲名')
+     result=remote(condition(r) if r else '', 'PATCH' if r else 'POST',dict(title=d['title'],doc=d,version=str(uuid.uuid4()),updated_at=datetime.datetime.now(datetime.timezone.utc).isoformat()))
+     if not result:return st.warning('歌曲已變動，請重新整理或另存。')
+     S.cloud_active=result[0];S.pop('cloud_rows',None);S.cloud_notice='已儲存至雲端';st.rerun()
+    if S.get('cloud_notice'):st.success(S.pop('cloud_notice'))
+    if st.button('另存至雲端'):save_cloud()
+    if active and st.button('更新雲端曲目「'+active['title']+'」'):save_cloud(active)
+    if matches:
+     rid=st.selectbox('雲端歌曲',list(matches),format_func=lambda k:matches[k]['title']+' · '+k[:6])
+     row=matches[rid]
+     if st.button('開啟雲端歌曲並取代編輯區'):
+      record=remote(condition(row))[0];load(record['doc']);S.cloud_active=record;st.rerun()
+     if st.checkbox('確認刪除此雲端歌曲',key='delete'+row['version']) and st.button('永久刪除雲端歌曲'):
+      if remote(condition(row),'DELETE'):
+       if active and active['id']==rid:S.pop('cloud_active',None)
+       S.pop('cloud_rows',None);st.rerun()
+      else:st.warning('歌曲已變動，請重新整理。')
+  except Exception:st.error('雲端操作未完成。請檢查登入、連線與資料表設定，若登入逾時請登出後再登入。')
 bad=list(issues(d))
 for col,(label,val) in zip(st.columns(4),[('譜面小節',len(d['bars'])),('展開小節',len(order)),('演奏秒數',round(240*len(order)/d['bpm'])),('待修正',len(bad))]):col.metric(label,val)
 def suggest(notes):
