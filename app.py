@@ -622,6 +622,29 @@ function save(){let a=document.createElement('a');a.href=URL.createObjectURL(new
 'recognize.py': r'''import argparse,os,json,base64,io
 from pathlib import Path
 from PIL import Image
+class ScoreError(Exception):pass
+def score_format():
+ def array(item):return dict(type='array',items=item)
+ def obj(**fields):return dict(type='object',properties=fields,required=list(fields),additionalProperties=False)
+ integer=dict(type='integer')
+ string=dict(type='string')
+ bar=obj(chord=string,parts=array(array(array(integer))))
+ return dict(type='json_schema',schema=obj(title=string,bpm=integer,bars=array(bar),sequence=array(integer),warnings=array(string)))
+def parse_claude(result):
+ reason=result.get('stop_reason')
+ if reason=='max_tokens':raise InterruptedError()
+ if reason=='refusal':raise ScoreError('OCR｜Claude 未接受這次辨識請求，請確認輸入是可辨識的樂譜。')
+ if reason not in (None,'end_turn','stop_sequence'):raise ScoreError('OCR｜回覆提前結束，未套用不完整樂譜。')
+ text=''.join(b.get('text','') for b in result.get('content',[]) if b.get('type')=='text').strip()
+ if not text:raise ScoreError('OCR｜Claude 沒有回傳文字內容。')
+ begin=text.find('{')
+ if begin<0:raise ScoreError('JSON｜回覆只有文字，未找到樂譜資料。')
+ try:data,end=json.JSONDecoder().raw_decode(text,begin)
+ except json.JSONDecodeError as e:raise ScoreError(f'JSON｜樂譜格式錯誤，位置為第 {e.lineno} 行、第 {e.colno} 字。請分段辨識。') from None
+ if '{' in text[end:] or not isinstance(data.get('bars'),list) or not data['bars']:
+  raise ScoreError('JSON｜沒有取得單一完整樂譜，請確認圖片清晰且包含簡譜。')
+ if data.get('sequence')==[]:data.pop('sequence')
+ return data
 def images(path):
  if path.suffix.lower()=='.pdf':
   import fitz
@@ -640,8 +663,8 @@ def main():
   blocks=[]
   for img in images(args.image):
    blocks.append(dict(type='image',source=dict(type='base64',media_type='image/png',data=base64.b64encode(img).decode())))
-  blocks.append(dict(type='text',text=content[0]['text']+' Return only JSON. Do not include Markdown or explanations.'))
-  payload=dict(model='claude-sonnet-4-6',max_tokens=16000,messages=[dict(role='user',content=blocks)])
+  blocks.append(dict(type='text',text=content[0]['text']+' For a single melody use one part per bar. Always provide a complete sequence in playback order. Return only JSON. Do not include Markdown or explanations.'))
+  payload=dict(model='claude-sonnet-4-6',max_tokens=16000,output_config=dict(format=score_format()),messages=[dict(role='user',content=blocks)])
   conn=http.client.HTTPSConnection('api.anthropic.com',timeout=180)
   try:
    conn.request('POST','/v1/messages',body=json.dumps(payload).encode(),headers={'x-api-key':os.environ['ANTHROPIC_API_KEY'],'anthropic-version':'2023-06-01','content-type':'application/json'})
@@ -652,11 +675,10 @@ def main():
     err.status_code=response.status
     if response.status==400 and b'credit balance' in body.lower():err.code='credits'
     raise err
-   result=json.loads(body)
+   try:result=json.loads(body)
+   except json.JSONDecodeError:raise ScoreError('NETWORK｜收到的 API 回應無法解析，請稍後再試。') from None
   finally:conn.close()
-  if result.get('stop_reason')=='max_tokens':raise InterruptedError()
-  reply=''.join(b['text'] for b in result['content'] if b['type']=='text').strip()
-  data=json.loads(re.sub(r'^\x60{3}(?:json)?\s*|\s*\x60{3}$','',reply,flags=re.I))
+  data=parse_claude(result)
  else:
   from openai import OpenAI
   client=OpenAI(timeout=120,max_retries=0)
@@ -668,6 +690,7 @@ def main():
  with args.image.with_suffix('.review.json').open('x',encoding='utf8') as f:json.dump(data,f,ensure_ascii=False,indent=2)
 
 def diagnose(exc):
+ if isinstance(exc,ScoreError):return str(exc)
  status=getattr(exc,'status_code',None)
  code=getattr(exc,'code',None)
  if code=='credits':return '400｜Claude API 可用餘額不足，請檢查 Anthropic 帳務。'
@@ -752,7 +775,7 @@ with st.sidebar:
  st.divider()
  provider=st.radio('AI 辨識服務',['OpenAI','Claude'],horizontal=True)
  key=st.text_input(provider+' API Key',type='password',key='ocr_key_'+provider).strip()
- st.caption('辨識 v3.2 · '+('Anthropic / Claude Sonnet 4.6' if provider=='Claude' else 'OpenAI / GPT-4.1 mini'))
+ st.caption('辨識 v3.3 · '+('Anthropic / Claude Sonnet 4.6' if provider=='Claude' else 'OpenAI / GPT-4.1 mini'))
  up=st.file_uploader('匯入樂譜',type=['json','jpg','jpeg','png','webp','pdf'])
  if up and up.size>12*1024**2:st.error('最大 12 MB')
  elif up:
