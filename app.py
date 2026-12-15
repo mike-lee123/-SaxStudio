@@ -765,6 +765,7 @@ def load(d):
     break
  if problem:
   d=dict(d,sequence=natural,repeat_review={'reason':problem,'original':seq})
+ S.pop('notice5',None)
  S.edit_id=S.get('edit_id',0)+1
  S.pop('rhythm_undo',None);S.pop('rhythm_original',None)
  for k in ('local_id','local_version','cloud_active'):S.pop(k,None)
@@ -787,8 +788,97 @@ def issues(d):
 lengths=[3,4,6,9,12,18,24,36,48]
 def num(p):
  return '0' if not p else ['1','♯1','2','♯2','3','4','♯4','5','♯5','6','♭7','7'][p%12]+('↑' if p>=84 else '↓'*max(0,6-p//12))
+def suggest(notes):
+ # DP over elapsed ticks. Only preserve existing complete triplets on beat boundaries.
+ if not 1<=len(notes)<=16 or any(t<=0 for _,t in notes):return
+ states={0:(0,[])}
+ i=0
+ while i<len(notes):
+  old=notes[i][1]
+  triple=old==4
+  if triple and [t for _,t in notes[i:i+3]]!=[4,4,4]:return
+  options=[[4,4,4]] if triple else [[x] for x in lengths if x!=4]
+  nxt={}
+  for pos,(cost,path) in states.items():
+   if triple and pos%12:continue
+   for opt in options:
+    end=pos+sum(opt)
+    if end>48:continue
+    score=cost+(0 if old==opt[0] else 1+3*((old-opt[0])/max(old,opt[0]))**2)
+    if end not in nxt or score<nxt[end][0]:nxt[end]=(score,path+opt)
+  states=nxt
+  i+=3 if triple else 1
+ if 48 in states:return [[p,t] for (p,_),t in zip(notes,states[48][1])]
+def arrange5(source,style,correct):
+ doc=copy.deepcopy(source)
+ doc['style']=style
+ if not doc.get('title','').strip():doc['title']='未命名練習曲'
+ doc['title']=doc['title'][:40]
+ notes=doc.get('warnings') or []
+ notes=list(notes) if isinstance(notes,list) else [str(notes)]
+ if not 1<=len(doc['bars'])<=200:raise ValueError('限 1–200 小節')
+ for i,b in enumerate(doc['bars'],1):
+  parts=b['parts']
+  if len(parts) not in (1,3):raise ValueError('請使用單旋律或三聲部')
+  for j,a in enumerate(parts):
+   if not a or len(a)>64 or any(type(p)!=int or type(t)!=int or t<=0 or (p and not 58<=p<=86) for p,t in a):
+    raise ValueError(f'第 {i} 小節 A{j+1} 音域或時值不合法，請載入原稿校對')
+   total=sum(t for _,t in a)
+   if correct and total!=48:
+    fixed=suggest(a)
+    if fixed:
+     parts[j]=fixed
+     notes.append(f'第 {i} 小節 A{j+1} 由 {total}/48 推算為 4/4，請核對。')
+  if len(parts)==3 or not re.fullmatch(r'N\.C\.|[A-G]m?7?(,[A-G]m?7?)?',b['chord']):continue
+  mid=[];low=[];pos=0
+  for p,t in parts[0]:
+   c=b['chord'].split(',')[0 if pos<24 else -1]
+   pos+=t
+   m=l=0
+   if c!='N.C.' and p:
+    root=dict(C=0,D=2,E=4,F=5,G=7,A=9,B=11)[c[0]]
+    tones=[(root+k)%12 for k in [0,3 if 'm' in c else 4,7]+([10] if '7' in c else [])]
+    opts=[q for q in range(58,p-1) if q%12 in tones]
+    m=min(opts,key=lambda q:abs(p-q-(5 if style=='Slow Soul' else 4)),default=0)
+    l=min((q for q in opts if q<m-1),key=lambda q:(q%12!=root,abs(q-63)),default=0)
+   for voice,pitch in [(mid,m),(low,l)]:
+    if style=='Slow Soul' and voice and voice[-1][0]==pitch and voice[-1][1]+t in lengths and pos!=24+t:
+     voice[-1][1]+=t
+    else:voice.append([pitch,t])
+  parts.extend([mid,low])
+ doc['warnings']=notes
+ return doc
+def recognize5(up,provider,key,retry):
+ ext=Path(up.name).suffix.lower()
+ with tempfile.TemporaryDirectory() as tmp:
+  path=Path(tmp)/('input'+ext);path.write_bytes(up.getvalue())
+  env=dict(os.environ,PYTHONUTF8='1',OPENBLAS_NUM_THREADS='1',OMP_NUM_THREADS='1')
+  for name in ('OPENAI_API_KEY','ANTHROPIC_API_KEY'):env.pop(name,None)
+  env['SAX_PROVIDER']=provider
+  env['ANTHROPIC_API_KEY' if provider=='Claude' else 'OPENAI_API_KEY']=key
+  for attempt in range(1+int(retry)):
+   try:r=subprocess.run([sys.executable,str(BASE/'recognize.py'),str(path),'--send'],env=env,capture_output=True,timeout=240)
+   except subprocess.TimeoutExpired:raise ValueError('辨識逾時，請改用單頁。')
+   if not r.returncode:return path.with_suffix('.review.json').read_bytes()
+   reason=(r.stderr.decode('utf8','replace').strip().splitlines() or [''])[-1]
+   if not attempt and retry and re.match(r'^(JSON|NETWORK|50[0234])｜',reason):
+    st.info('第一次辨識未完成，正在重試一次。')
+    path.with_suffix('.review.json').unlink(missing_ok=True)
+    continue
+   if not re.match(r'^(?:[45][0-9]{2}(?: QUOTA| RATE)?|JSON|TIMEOUT|NETWORK|IMAGE|PACKAGE|LENGTH|KEY|OCR)｜',reason):reason='辨識中止，請改用單頁。'
+   raise ValueError(provider+' · '+reason[:160])
+
+ready5=False
+auto5=None
+if 'pending5' in S:
+ new5,fmt5,save_cloud5,prev5,original5=S.pop('pending5')
+ try:
+  load(new5)
+  S.backup5=prev5;S.source5=original5
+  auto5=(fmt5,save_cloud5)
+ except Exception:st.error('資料格式有誤，原曲保留。')
 with st.sidebar:
- st.title('SaxStudio v4.0')
+ st.title('SaxStudio v5.0')
  st.caption('CLOUD   /   ALTO SAX TRIO')
  with st.expander('＋ 新增空白歌曲'):
   with st.form('blank'):
@@ -808,13 +898,14 @@ with st.sidebar:
  st.divider()
  provider=st.radio('AI 辨識服務',['OpenAI','Claude'],horizontal=True)
  key=st.text_input(provider+' API Key',type='password',key='ocr_key_'+provider).strip()
- st.caption('SaxStudio v4.0 · '+('Anthropic / Claude Sonnet 4.6' if provider=='Claude' else 'OpenAI / GPT-4.1 mini'))
+ st.caption('SaxStudio v5.0 · '+('Anthropic / Claude Sonnet 4.6' if provider=='Claude' else 'OpenAI / GPT-4.1 mini'))
  up=st.file_uploader('匯入樂譜',type=['json','jpg','jpeg','png','webp','pdf'])
  if up and up.size>12*1024**2:st.error('最大 12 MB')
  elif up:
   ext=Path(up.name).suffix.lower()
   try:
    if ext=='.json':
+    ready5=True
     if st.button('載入 JSON'):load(json.loads(up.getvalue().decode('utf-8-sig')))
    else:
     if ext=='.pdf':
@@ -826,22 +917,10 @@ with st.sidebar:
     if key and ((provider=='Claude') != key.startswith('sk-ant-')):
      st.error('金鑰格式與所選服務不符，請確認。')
      key=''
-    if st.button('傳送並辨識',disabled=not key):
-     with tempfile.TemporaryDirectory() as tmp,st.spinner('辨識簡譜中'):
-      path=Path(tmp)/('input'+ext);path.write_bytes(up.getvalue())
-      env=dict(os.environ,PYTHONUTF8='1',OPENBLAS_NUM_THREADS='1',OMP_NUM_THREADS='1')
-      env.pop('OPENAI_API_KEY',None)
-      env.pop('ANTHROPIC_API_KEY',None)
-      env['SAX_PROVIDER']=provider
-      env['ANTHROPIC_API_KEY' if provider=='Claude' else 'OPENAI_API_KEY']=key
-      r=subprocess.run([sys.executable,str(BASE/'recognize.py'),str(path),'--send'],env=env,capture_output=True,timeout=240)
-      if r.returncode:
-       lines=r.stderr.decode('utf8','replace').strip().splitlines()
-       reason=lines[-1] if lines else ''
-       if not re.match(r'^(?:[45][0-9]{2}(?: QUOTA| RATE)?|JSON|TIMEOUT|NETWORK|IMAGE|PACKAGE|LENGTH|KEY|OCR)｜',reason):
-        reason='WORKER｜辨識程序中止，請縮小圖片或減少 PDF 頁數。'
-       raise ValueError(provider+' · '+reason)
-      S.ocr_backup=path.with_suffix('.review.json').read_bytes()
+    ready5=True
+    if st.button('只辨識，不編曲',disabled=not key):
+     with st.spinner('辨識簡譜中'):
+      S.ocr_backup=recognize5(up,provider,key,False)
       load(json.loads(S.ocr_backup))
   except subprocess.TimeoutExpired:st.error('TIMEOUT｜辨識逾時，已保留原曲。請改傳單頁。')
   except Exception as e:st.error('匯入失敗，保留原曲。'+str(e)[:180])
@@ -859,6 +938,76 @@ order=d.get('sequence',list(range(1,len(d['bars'])+1)))
 st.markdown(f'<div class="hero"><small>編曲工作室　 /　 ALTO SAX</small><b>{html.escape(d["title"])}</b><span>{"Slow Soul" if d.get("style")=="Slow Soul" else "Slow Rock"}　 ·　 4/4　 ·　 記譜 C 大調　 /　 實音 E♭ 大調</span></div>',unsafe_allow_html=True)
 import streamlit.components.v1 as components
 book=components.declare_component('saxbook',path=str(Path(__file__).resolve().parent/'songbook'))
+try:
+ url=st.secrets.get('SUPABASE_URL','').rstrip('/')
+ pub=st.secrets.get('SUPABASE_PUBLISHABLE_KEY','')
+except FileNotFoundError:url=pub=''
+def cloud(path,method='GET',body=None,token=None):
+ import requests
+ headers={'apikey':pub,'Prefer':'return=representation'}
+ if token:headers['Authorization']='Bearer '+token
+ res=requests.request(method,url+path,headers=headers,json=body,timeout=12,allow_redirects=False)
+ if not 200<=res.status_code<300:raise ValueError('cloud')
+ return res.json()
+
+def store5():
+ item=S.retry5doc
+ def request5(path,method='GET',body=None):
+  return cloud('/rest/v1/sax_songs'+path,method,body,S.cloud_token)
+ rows=request5('?id=eq.'+item['id'])
+ if not rows:rows=request5('','POST',item)
+ if not rows or rows[0]['doc']!=item['doc']:raise ValueError()
+ if item['doc']==S.doc:S.cloud_active=rows[0]
+ S.pop('cloud_rows',None);S.pop('retry5doc',None)
+ S.notice5='已生成並儲存至雲端曲庫 · '+item['title']+'。下方可預覽及下載。'
+st.subheader('一鍵生成 · Alto Sax 三重奏')
+if S.get('notice5') and S.get('result') and S.result[0]==hashlib.sha256(raw(d)).hexdigest():st.caption('成品位於頁面下方「03　預覽與下載」。')
+
+st.caption('左側上傳 PDF 或圖片並填入 API Key，或直接使用目前樂譜。限 4/4 簡譜，原有三聲部會保留。')
+sources=['目前樂譜']
+if S.get('ocr_backup'):sources.append('最近辨識原稿（免費重用）')
+if ready5:sources.insert(0,'上傳檔案')
+src5=st.selectbox('生成來源',sources)
+a5,b5=st.columns(2)
+style5=a5.selectbox('編曲風格',['Slow Rock','Slow Soul'],index=int(d.get('style')=='Slow Soul'),key=f'style5_{S.edit_id}')
+format5=b5.selectbox('一鍵成品',['樂譜與 MIDI','加三版 MP3','加三版 MP3、MP4'])
+st.caption('Slow Rock 和聲跟隨旋律節奏，Slow Soul 合併相鄰同音。兩者沿用原有伴奏音色。')
+correct5=st.checkbox('自動推算 4/4 時值（弱起、變拍請取消）',True)
+online5=bool(S.get('cloud_token'))
+save5=st.checkbox('成功後另存三部編曲至個人雲端曲庫',value=online5,disabled=not online5,key='autoCloud'+str(online5))
+if not online5:st.caption('如需自動存入 Supabase，請先在下方「雲端曲庫」登入。未登入仍可製作與下載。')
+paid5=src5=='上傳檔案' and ext!='.json'
+retry5=False
+if paid5:
+ st.info(f'將傳送 {up.name} 到 {provider} 辨識，依 API 用量計費。')
+ retry5=st.checkbox('遇到格式或暫時性連線錯誤時重試一次，可能另計費')
+ if not key:st.warning('請先在左側填入對應的 API Key。')
+if st.button('一鍵生成並儲存' if save5 else '一鍵生成',type='primary',disabled=(paid5 and not key) or bool(save5 and S.get('retry5doc'))):
+ try:
+  with st.spinner('讀取樂譜、校正時值並編排三聲部…'):
+   if paid5:S.ocr_backup=recognize5(up,provider,key,retry5)
+   source5=d if src5=='目前樂譜' else json.loads(up.getvalue().decode('utf-8-sig') if src5=='上傳檔案' and not paid5 else S.ocr_backup)
+   if not isinstance(source5,dict):raise ValueError('無效樂譜')
+   candidate=arrange5(source5,style5,correct5)
+   S.pending5=(candidate,format5,save5,raw(d),raw(source5))
+   st.rerun()
+ except Exception as e:
+  st.error('生成中止，原曲保留。'+(str(e)[:180] if isinstance(e,ValueError) else '請檢查樂譜格式。'))
+if S.get('backup5'):
+ st.download_button('下載生成前的編輯區備份',S.backup5,'Before_generation.json')
+ st.download_button('下載本次校正前原稿',S.source5,'Original_score.json')
+if S.get('notice5') and (not S.get('result') or S.result[0]==hashlib.sha256(raw(d)).hexdigest()):
+ st.info(S.notice5)
+ if S.get('result') and Path(S.result[1]).exists():
+  z5=Path(S.result[1])
+  st.download_button('下載一鍵生成成果 ZIP',z5.read_bytes(),z5.name,'application/zip',key='quickzip5')
+
+if S.get('retry5doc'):
+ st.warning('雲端尚未確認儲存。可重試同一份生成結果，無須重做辨識。')
+ st.download_button('下載待儲存的三部草稿',raw(S.retry5doc['doc']),'Pending.json')
+ if online5 and st.button('重試雲端儲存'):
+  try:store5();st.rerun()
+  except Exception:st.error('未能確認存檔，請檢查登入與連線。')
 st.caption('先套用小節與演奏順序，再儲存。儲存內容包括曲名、速度、和弦、聲部與演奏順序。')
 event=book(doc=d,active=S.get('local_id'),version=S.get('local_version'),key='saxbook4',default=None)
 if event and event.get('nonce')!=S.get('book_nonce'):
@@ -886,17 +1035,6 @@ revoke all on public.sax_songs from public, anon, authenticated;
 grant select,insert,update,delete on public.sax_songs to authenticated;
 create policy own_songs on public.sax_songs for all to authenticated
  using ((select auth.uid())=owner_id) with check ((select auth.uid())=owner_id);"""
-try:
- url=st.secrets.get('SUPABASE_URL','').rstrip('/')
- pub=st.secrets.get('SUPABASE_PUBLISHABLE_KEY','')
-except FileNotFoundError:url=pub=''
-def cloud(path,method='GET',body=None,token=None):
- import requests
- headers={'apikey':pub,'Prefer':'return=representation'}
- if token:headers['Authorization']='Bearer '+token
- res=requests.request(method,url+path,headers=headers,json=body,timeout=12,allow_redirects=False)
- if not 200<=res.status_code<300:raise ValueError('cloud')
- return res.json()
 with st.expander('雲端曲庫 · 跨裝置存取' if url and pub else '雲端曲庫 · 尚未連線'):
  if not (re.fullmatch(r'https://[a-z0-9-]+\.supabase\.co',url) and pub.startswith('sb_publishable_')):
   st.write('管理員可在 Supabase 新專案的 SQL Editor 執行下方 SQL，再於 Authentication 新增使用者。將以下兩項填入 Streamlit 的 Secrets，請勿填入管理金鑰。')
@@ -914,7 +1052,7 @@ with st.expander('雲端曲庫 · 跨裝置存取' if url and pub else '雲端�
       st.rerun()
    else:
     if st.button('登出雲端'):
-     for k in ['cloud_token','cloud_active','cloud_rows']:S.pop(k,None)
+     for k in ['cloud_token','cloud_active','cloud_rows','retry5doc','cloud_notice']:S.pop(k,None)
      st.rerun()
     def remote(q,method='GET',body=None):
      return cloud('/rest/v1/sax_songs'+q,method,body,S.cloud_token)
@@ -945,27 +1083,6 @@ with st.expander('雲端曲庫 · 跨裝置存取' if url and pub else '雲端�
   except Exception:st.error('雲端操作未完成。請檢查登入、連線與資料表設定，若登入逾時請登出後再登入。')
 bad=list(issues(d))
 for col,(label,val) in zip(st.columns(4),[('譜面小節',len(d['bars'])),('展開小節',len(order)),('演奏秒數',round(240*len(order)/d['bpm'])),('待修正',len(bad))]):col.metric(label,val)
-def suggest(notes):
- # DP over elapsed ticks. Only preserve existing complete triplets on beat boundaries.
- if not 1<=len(notes)<=16 or any(t<=0 for _,t in notes):return
- states={0:(0,[])}
- i=0
- while i<len(notes):
-  old=notes[i][1]
-  triple=old==4
-  if triple and [t for _,t in notes[i:i+3]]!=[4,4,4]:return
-  options=[[4,4,4]] if triple else [[x] for x in lengths if x!=4]
-  nxt={}
-  for pos,(cost,path) in states.items():
-   if triple and pos%12:continue
-   for opt in options:
-    end=pos+sum(opt)
-    if end>48:continue
-    score=cost+(0 if old==opt[0] else 1+3*((old-opt[0])/max(old,opt[0]))**2)
-    if end not in nxt or score<nxt[end][0]:nxt[end]=(score,path+opt)
-  states=nxt
-  i+=3 if triple else 1
- if 48 in states:return [[p,t] for (p,_),t in zip(notes,states[48][1])]
 if d.get('warnings'):
  with st.expander('辨識備註 · 請核對原調、變拍、三連音及反覆'):
   for w in (d['warnings'] if isinstance(d['warnings'],list) else [d['warnings']]):st.text(str(w))
@@ -1027,6 +1144,9 @@ with st.expander('反覆順序與演奏路線',expanded=isinstance(review,dict))
    d.pop('repeat_review',None)
    S.edit_id+=1
    st.rerun()
+with st.expander('三部簡譜預覽 · 音級與時值',expanded=bool(S.get('notice5'))):
+ st.caption('每音後括號內為時值，12 為一拍。完整排版請看下方 PDF。')
+ st.dataframe(pd.DataFrame([dict({'小節':n,'和弦':bar['chord']},**{f'A{j}':'  '.join(f'{num(p)}({t})' for p,t in part) for j,part in enumerate(bar['parts'],1)}) for n,bar in enumerate(d['bars'],1)]),hide_index=True,width='stretch')
 st.subheader('01　逐小節校對')
 a,b=st.columns([1,3])
 i=int(a.number_input('譜面小節',1,len(d['bars']),key='bar'))-1
@@ -1059,7 +1179,17 @@ st.caption('含總譜、分譜、MusicXML、可編輯 HTML 與 JSON。影片包�
 digest=hashlib.sha256(raw(d)).hexdigest()
 long_audio=mode.startswith('加') and 240*len(order)/d['bpm']>250
 if long_audio:st.warning('雲端版單次影音限 250 秒，請分段或選擇樂譜與 MIDI。')
-if st.button('開始製作',type='primary',disabled=bool(bad) or long_audio):
+manual5=st.button('開始製作',type='primary',disabled=bool(bad) or long_audio)
+if auto5:
+ mode=auto5[0]
+ fallback5=mode.startswith('加') and 240*len(order)/d['bpm']>250
+ if fallback5:
+  mode='樂譜與 MIDI'
+  st.warning('超過 250 秒，這次僅輸出樂譜與 MIDI。')
+ if bad or review:
+  S.notice5='已保留編曲草稿，請先核對時值或演奏順序，尚未自動匯出及存檔。'
+  st.warning(S.notice5)
+if manual5 or (auto5 and not bad and not review):
  root=BASE/'Results';root.mkdir(exist_ok=True)
  job=Path(tempfile.mkdtemp(dir=root,prefix='session_'))
  src=job/'input.json';src.write_bytes(raw(d))
@@ -1075,6 +1205,15 @@ if st.button('開始製作',type='primary',disabled=bool(bad) or long_audio):
    status.update(label='製作失敗',state='error');st.error('請檢查資料格式、字型套件及雲端記憶體。');print(''.join(logs)[-1200:])
   else:
    S.result=(digest,str(next(job.glob('*.zip'))));status.update(label='製作完成',state='complete',expanded=False)
+   if auto5:
+    S.notice5='生成完成。請往下查看預覽及下載。'
+    if auto5[1]:
+     import uuid
+     S.retry5doc=dict(id=str(uuid.uuid4()),title=d['title'],doc=copy.deepcopy(d))
+     try:store5()
+     except Exception:S.notice5='樂譜已生成，雲端寫入尚未確認，請重試儲存。'
+    if fallback5:S.notice5+=' 影音超過 250 秒，本次僅輸出樂譜與 MIDI。'
+    st.rerun()
 if S.get('result'):
  last,path=S.result;z=Path(path);directory=z.with_suffix('')
  if last!=digest:st.warning('目前顯示前一版成果，請重新製作以更新。')
