@@ -643,7 +643,7 @@ def parse_claude(result):
  except json.JSONDecodeError as e:raise ScoreError(f'JSON｜樂譜格式錯誤，位置為第 {e.lineno} 行、第 {e.colno} 字。請分段辨識。') from None
  if '{' in text[end:] or not isinstance(data.get('bars'),list) or not data['bars']:
   raise ScoreError('JSON｜沒有取得單一完整樂譜，請確認圖片清晰且包含簡譜。')
- if data.get('sequence')==[]:data.pop('sequence')
+
  return data
 def images(path):
  if path.suffix.lower()=='.pdf':
@@ -663,7 +663,7 @@ def main():
   blocks=[]
   for img in images(args.image):
    blocks.append(dict(type='image',source=dict(type='base64',media_type='image/png',data=base64.b64encode(img).decode())))
-  blocks.append(dict(type='text',text=content[0]['text']+' For a single melody use one part per bar. Always provide a complete sequence in playback order. Return only JSON. Do not include Markdown or explanations.'))
+  blocks.append(dict(type='text',text=content[0]['text']+' For a single melody use one part per bar. Use only 1-based indices into bars, never printed labels. Keep valid repeats. If uncertain use [] and explain in warnings. Return only JSON. Do not include Markdown or explanations.'))
   payload=dict(model='claude-sonnet-4-6',max_tokens=16000,output_config=dict(format=score_format()),messages=[dict(role='user',content=blocks)])
   conn=http.client.HTTPSConnection('api.anthropic.com',timeout=180)
   try:
@@ -746,8 +746,21 @@ def load(d):
   if not isinstance(b.get('chord'),str) or len(b['parts']) not in (1,3):raise ValueError(f'第 {i} 小節需有和弦及一或三個聲部')
   for part in b['parts']:
    if not isinstance(part,list) or any(type(p)!=int or type(t)!=int for p,t in part):raise ValueError('音高與時值需為整數')
- seq=d.get('sequence',list(range(1,len(d['bars'])+1)))
- if not isinstance(seq,list) or not 1<=len(seq)<=200 or any(type(x)!=int or not 1<=x<=len(d['bars']) for x in seq):raise ValueError('反覆順序無效')
+ count=len(d['bars'])
+ seq=d.get('sequence')
+ natural=list(range(1,count+1))
+ problem=''
+ if 'sequence' not in d:seq=natural
+ elif not isinstance(seq,list) or not seq:problem='沒有可用的反覆順序'
+ elif len(seq)>200:problem=f'反覆展開有 {len(seq)} 小節，超過 200 小節上限'
+ else:
+  for pos,x in enumerate(seq,1):
+   if type(x)!=int or not 1<=x<=count:
+    problem=f'順序第 {pos} 項為 {str(x)[:18]}，有效小節為 1 至 {count}'
+    break
+ if problem:
+  d=dict(d,sequence=natural,repeat_review={'reason':problem,'original':seq})
+ S.edit_id=S.get('edit_id',0)+1
  S.doc=d;S.rev=S.get('rev',0)+1;S.pop('result',None);S.bar=1
 def sample(f):load(json.loads((BASE/f).read_text('utf-8-sig')))
 if 'cloud_dir' not in S:
@@ -775,7 +788,7 @@ with st.sidebar:
  st.divider()
  provider=st.radio('AI 辨識服務',['OpenAI','Claude'],horizontal=True)
  key=st.text_input(provider+' API Key',type='password',key='ocr_key_'+provider).strip()
- st.caption('辨識 v3.3 · '+('Anthropic / Claude Sonnet 4.6' if provider=='Claude' else 'OpenAI / GPT-4.1 mini'))
+ st.caption('辨識 v3.4 · '+('Anthropic / Claude Sonnet 4.6' if provider=='Claude' else 'OpenAI / GPT-4.1 mini'))
  up=st.file_uploader('匯入樂譜',type=['json','jpg','jpeg','png','webp','pdf'])
  if up and up.size>12*1024**2:st.error('最大 12 MB')
  elif up:
@@ -808,9 +821,15 @@ with st.sidebar:
        if not re.match(r'^(?:[45][0-9]{2}(?: QUOTA| RATE)?|JSON|TIMEOUT|NETWORK|IMAGE|PACKAGE|LENGTH|KEY|OCR)｜',reason):
         reason='WORKER｜辨識程序中止，請縮小圖片或減少 PDF 頁數。'
        raise ValueError(provider+' · '+reason)
-      load(json.loads(path.with_suffix('.review.json').read_text('utf8')))
+      S.ocr_backup=path.with_suffix('.review.json').read_bytes()
+      load(json.loads(S.ocr_backup))
   except subprocess.TimeoutExpired:st.error('TIMEOUT｜辨識逾時，已保留原曲。請改傳單頁。')
   except Exception as e:st.error('匯入失敗，保留原曲。'+str(e)[:180])
+ if 'ocr_backup' in S:
+  st.download_button('下載最近一次辨識原稿',S.ocr_backup,'SaxStudio_OCR.json','application/json')
+  if st.button('重新載入辨識原稿（不呼叫 API）'):
+   try:load(json.loads(S.ocr_backup))
+   except Exception as e:st.error(str(e)[:160])
  st.caption('切換曲目前請先保存 JSON。')
  d=S.doc;rev=S.rev
  d['title']=st.text_input('曲名',d['title'],max_chars=40,key=f'name{rev}')
@@ -822,6 +841,27 @@ bad=list(issues(d))
 for col,(label,val) in zip(st.columns(4),[('譜面小節',len(d['bars'])),('展開小節',len(order)),('演奏秒數',round(240*len(order)/d['bpm'])),('待修正',len(bad))]):col.metric(label,val)
 if d.get('warnings'):st.warning(str(d['warnings']))
 if bad:st.error(' ｜ '.join(bad[:6]))
+review=d.get('repeat_review')
+if isinstance(review,dict):
+ st.warning(str(review.get('reason','請確認反覆'))+'。已保留音符，暫按譜面順奏一次。請核對反覆段。')
+ st.caption('原始順序（前 500 字）')
+ st.code(str(review.get('original'))[:500])
+with st.expander('反覆順序與演奏路線',expanded=isinstance(review,dict)):
+ st.caption('填入譜面小節編號，以逗號分隔。例 1,2,1,2,3 表示重奏前兩小節後接第 3 小節。最多 200 項。')
+ route=st.text_area('演奏順序',value=','.join(map(str,order)),key=f'route{S.edit_id}')
+ apply,reset=st.columns(2)
+ save_route=apply.button('套用演奏順序')
+ reset_route=reset.button('確認按譜面順奏一次')
+ if save_route or reset_route:
+  try:
+   new=list(range(1,len(d['bars'])+1)) if reset_route else [int(x) for x in route.replace('，',',').split(',')]
+   if not 1<=len(new)<=200 or any(not 1<=i<=len(d['bars']) for i in new):raise ValueError
+  except ValueError:st.error(f'未變更。請填 1 至 {len(d["bars"])} 的整數，以逗號分隔，最多 200 項。')
+  else:
+   d['sequence']=new
+   d.pop('repeat_review',None)
+   S.edit_id+=1
+   st.rerun()
 st.subheader('01　逐小節校對')
 a,b=st.columns([1,3])
 i=int(a.number_input('譜面小節',1,len(d['bars']),key='bar'))-1
